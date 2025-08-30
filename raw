@@ -1,0 +1,142 @@
+import boto3
+import json
+import urllib.parse
+
+dynamodb = boto3.resource('dynamodb')
+s3 = boto3.client('s3')
+
+BUCKET_NAME = 'library194'
+TABLE_NAME = 'Users'
+
+def lambda_handler(event, context):
+    path = event.get("rawPath", "/")
+    method = event["requestContext"]["http"]["method"]
+    headers = {'Content-Type': 'text/html'}
+
+    if path == "/" and method == "GET":
+        return {"statusCode": 200, "headers": headers, "body": login_page()}
+
+    elif path == "/login" and method == "POST":
+        body = json.loads(event["body"])
+        return login_user(body)
+
+    elif path == "/user" and method == "GET":
+        params = event.get("queryStringParameters", {})
+        user = params.get("user")
+        return {"statusCode": 200, "headers": headers, "body": user_page(user)}
+
+    elif path == "/upload" and method == "POST":
+        body = json.loads(event["body"])
+        return upload_video(body)
+
+    elif path == "/delete" and method == "POST":
+        body = json.loads(event["body"])
+        return delete_video(body)
+
+    elif path == "/logout" and method == "GET":
+        return {"statusCode": 200, "headers": headers, "body": logout_page()}
+
+    else:
+        return {"statusCode": 404, "headers": headers, "body": "Not Found"}
+
+# === HTML Pages ===
+
+def login_page():
+    return '''
+    <html><body>
+    <h2>Login</h2>
+    <form onsubmit="event.preventDefault(); login();">
+        Username: <input id="username"><br>
+        Password: <input id="password" type="password"><br>
+        <button type="submit">Login</button>
+    </form>
+    <script>
+        function login() {
+            fetch('/login', {
+                method: 'POST',
+                body: JSON.stringify({
+                    username: document.getElementById("username").value,
+                    password: document.getElementById("password").value
+                })
+            }).then(r => r.json()).then(data => {
+                if (data.success) window.location.href = "/user?user=" + data.user;
+                else alert("Login failed");
+            });
+        }
+    </script>
+    </body></html>
+    '''
+
+def user_page(username):
+    videos = s3.list_objects_v2(Bucket=BUCKET_NAME, Prefix=f"{username}/").get('Contents', [])
+    video_list = "".join([
+        f"<li>{v['Key'].split('/')[-1]} <button onclick=\"deleteVideo('{v['Key']}')\">Delete</button></li>"
+        for v in videos
+    ])
+    return f'''
+    <html><body>
+    <h2>Welcome {username}</h2>
+    <input type="file" id="file">
+    <button onclick="upload()">Upload</button>
+    <ul>{video_list}</ul>
+    <a href="/logout">Logout</a>
+    <script>
+        const user = "{username}";
+        function upload() {{
+            const file = document.getElementById("file").files[0];
+            fetch('/upload', {{
+                method: 'POST',
+                body: JSON.stringify({{ username: user, filename: file.name }})
+            }}).then(r => r.json()).then(data => {{
+                fetch(data.url, {{
+                    method: 'PUT',
+                    body: file
+                }}).then(() => location.reload());
+            }});
+        }}
+        function deleteVideo(key) {{
+            fetch('/delete', {{
+                method: 'POST',
+                body: JSON.stringify({{ key }})
+            }}).then(() => location.reload());
+        }}
+    </script>
+    </body></html>
+    '''
+
+def logout_page():
+    return '''
+    <html><body>
+    <h2>You have been logged out.</h2>
+    <a href="/">Return to login</a>
+    </body></html>
+    '''
+
+# === Functional Handlers ===
+
+def login_user(body):
+    username = body.get("username")
+    password = body.get("password")
+
+    table = dynamodb.Table(TABLE_NAME)
+    item = table.get_item(Key={'username': username}).get('Item')
+
+    if item and item['password'] == password:
+        return {"statusCode": 200, "body": json.dumps({"success": True, "user": username})}
+    return {"statusCode": 401, "body": json.dumps({"success": False})}
+
+def upload_video(body):
+    username = body.get("username")
+    filename = body.get("filename")
+    key = f"{username}/{filename}"
+
+    url = s3.generate_presigned_url('put_object',
+        Params={'Bucket': BUCKET_NAME, 'Key': key},
+        ExpiresIn=300)
+
+    return {"statusCode": 200, "body": json.dumps({"url": url})}
+
+def delete_video(body):
+    key = body.get("key")
+    s3.delete_object(Bucket=BUCKET_NAME, Key=key)
+    return {"statusCode": 200, "body": json.dumps({"deleted": True})}
